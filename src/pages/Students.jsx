@@ -367,6 +367,7 @@ export function StudentDetail() {
 export function StudentForm({ open, onClose, initial }) {
   const { create, update, toast } = useApp()
   const [form, setForm] = useState(null)
+  const [saving, setSaving] = useState(false) // 防双击重复提交
 
   React.useEffect(() => {
     if (open) {
@@ -398,6 +399,7 @@ export function StudentForm({ open, onClose, initial }) {
       toast('请填写学生姓名', 'error')
       return
     }
+    setSaving(true)
     try {
       if (initial) {
         await update('students', initial.id, form)
@@ -409,6 +411,8 @@ export function StudentForm({ open, onClose, initial }) {
       onClose()
     } catch (e) {
       toast(e.message || '保存失败', 'error')
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -422,7 +426,7 @@ export function StudentForm({ open, onClose, initial }) {
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
-          <Button onClick={submit}>保存</Button>
+          <Button onClick={submit} disabled={saving}>{saving ? '保存中…' : '保存'}</Button>
         </>
       }
     >
@@ -481,6 +485,7 @@ export function StudentForm({ open, onClose, initial }) {
 export function PackageForm({ open, onClose, studentId, defaultCourseId }) {
   const { db, create, createMany, toast } = useApp()
   const [form, setForm] = useState(null)
+  const [saving, setSaving] = useState(false) // 防双击重复提交
 
   React.useEffect(() => {
     if (open) {
@@ -536,12 +541,15 @@ export function PackageForm({ open, onClose, studentId, defaultCourseId }) {
         note: form.note ? form.note + '（赠送）' : '报名赠送',
       })
     }
+    setSaving(true)
     try {
       await createMany('packages', rows)
       toast(`课包已录入：正式 ${hoursFmt(form.formalHours)} + 赠送 ${hoursFmt(form.giftHours)} 课时`)
       onClose()
     } catch (e) {
       toast(e.message || '保存失败', 'error')
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -555,7 +563,7 @@ export function PackageForm({ open, onClose, studentId, defaultCourseId }) {
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
-          <Button onClick={submit}>保存课包</Button>
+          <Button onClick={submit} disabled={saving}>{saving ? '保存中…' : '保存课包'}</Button>
         </>
       }
     >

@@ -14,6 +14,7 @@ export default function GroupFormModal({ open, onClose, initial }) {
   const [newCourseName, setNewCourseName] = useState('')
   const [roster, setRoster] = useState([])
   const [poolTouched, setPoolTouched] = useState(false) // 用户手动改过消课池后，不再自动切换
+  const [saving, setSaving] = useState(false) // 防双击重复提交（网络慢时保存无反馈，容易再点一次）
 
   useEffect(() => {
     if (!open) return
@@ -100,6 +101,7 @@ export default function GroupFormModal({ open, onClose, initial }) {
       if (!ok) return
     }
 
+    setSaving(true)
     try {
       let courseId = form.courseId
       if (!courseId) {
@@ -133,6 +135,8 @@ export default function GroupFormModal({ open, onClose, initial }) {
       onClose()
     } catch (e) {
       toast(e.message || '保存失败', 'error')
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -147,7 +151,7 @@ export default function GroupFormModal({ open, onClose, initial }) {
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
-          <Button onClick={submit}>保存</Button>
+          <Button onClick={submit} disabled={saving}>{saving ? '保存中…' : '保存'}</Button>
         </>
       }
     >

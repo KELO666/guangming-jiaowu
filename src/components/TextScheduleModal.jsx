@@ -22,6 +22,7 @@ export default function TextScheduleModal({ open, onClose }) {
   )
   // 编辑覆盖层：直接改 parsed 太重，用浅拷贝 state
   const [parsedState, setParsed] = useState([])
+  const [saving, setSaving] = useState(false) // 防双击重复提交
   React.useEffect(() => {
     setParsed(parsed)
   }, [parsed]) // eslint-disable-line
@@ -90,6 +91,7 @@ export default function TextScheduleModal({ open, onClose }) {
       )
       if (!ok) return
     }
+    setSaving(true)
     try {
       let createdCourses = 0
       let createdGroups = 0
@@ -105,6 +107,8 @@ export default function TextScheduleModal({ open, onClose }) {
       onClose()
     } catch (e) {
       toast(e.message || '创建失败', 'error')
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -162,11 +166,17 @@ export default function TextScheduleModal({ open, onClose }) {
           </Button>
           <Button
             onClick={submit}
-            disabled={!okLines.length}
+            disabled={saving || !okLines.length}
             variant={conflictInfo.count > 0 ? 'dangerSolid' : 'primary'}
           >
-            {conflictInfo.count > 0 && <AlertTriangle size={15} />}
-            <Sparkles size={16} /> 创建班课{conflictInfo.count > 0 ? `（${conflictInfo.count} 处冲突）` : ''}
+            {saving ? (
+              '创建中…'
+            ) : (
+              <>
+                {conflictInfo.count > 0 && <AlertTriangle size={15} />}
+                <Sparkles size={16} /> 创建班课{conflictInfo.count > 0 ? `（${conflictInfo.count} 处冲突）` : ''}
+              </>
+            )}
           </Button>
         </div>
       </div>

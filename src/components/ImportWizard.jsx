@@ -13,6 +13,7 @@ import RosterPicker from './RosterPicker'
 // ============================================================
 export default function ImportWizard({ open, onClose }) {
   const { db, create, createMany, toast, confirm } = useApp()
+  const [saving, setSaving] = useState(false) // 防双击重复提交
   const [step, setStep] = useState('input') // input | preview
   const [pasteText, setPasteText] = useState('')
   const [parsed, setParsed] = useState(null) // parseSheetRows 结果
@@ -155,6 +156,7 @@ export default function ImportWizard({ open, onClose }) {
       )
       if (!ok) return
     }
+    setSaving(true)
     try {
       let courseId = meta.courseId
       if (!courseId && meta.newCourseName.trim()) {
@@ -199,6 +201,8 @@ export default function ImportWizard({ open, onClose }) {
       reset()
     } catch (e) {
       toast(e.message || '生成失败', 'error')
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -417,8 +421,8 @@ export default function ImportWizard({ open, onClose }) {
             <Button variant="outline" onClick={() => setStep('input')}>
               上一步
             </Button>
-            <Button onClick={submit} disabled={!includeRows.length}>
-              <Check size={16} /> 确认生成 {includeRows.length} 节课
+            <Button onClick={submit} disabled={saving || !includeRows.length}>
+              {saving ? '生成中…' : (<><Check size={16} /> 确认生成 {includeRows.length} 节课</>)}
             </Button>
           </div>
         </div>
