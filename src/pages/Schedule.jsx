@@ -442,8 +442,19 @@ function SessionModal({ id, onClose }) {
 
   const del = async () => {
     if (hasSaved) return toast('已有点名/登记记录的课次不能删除，可先撤销记录', 'error')
-    const ok = await confirm('删除课次', '确定删除这节课？', true)
-    if (!ok) return
+    // 规律班课（长期循环/限时）的课次删除后，会被补齐逻辑按规律重新生成——必须引导用「取消课次」
+    const regenRisk = g && g.active && g.type !== 'single'
+    if (regenRisk) {
+      const ok = await confirm(
+        '这是班课的规律课次',
+        '直接删除会在下次打开课表时按班课规律重新生成（看起来就像"删了没用"）。\n\n这一周停课请改用「取消课次」——它会记住这次停课，不会被重新生成。\n\n仍要永久删除这节课吗？',
+        true
+      )
+      if (!ok) return
+    } else {
+      const ok = await confirm('删除课次', '确定删除这节课？', true)
+      if (!ok) return
+    }
     await remove('sessions', s.id)
     onClose()
   }
