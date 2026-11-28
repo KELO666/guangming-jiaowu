@@ -48,7 +48,8 @@ export function createCloudApi({ url, anonKey }) {
     if (/relation .* does not exist|schema cache|42P01/i.test(msg))
       return '数据表还没创建：请先到 Supabase 控制台 SQL Editor 执行建表 SQL（向导第2步可复制）'
     if (/JWT|apikey|Invalid API key/i.test(msg)) return 'anon key 不正确，请检查'
-    if (/Failed to fetch|NetworkError/i.test(msg)) return '网络连接失败，请检查 Supabase 地址是否正确'
+    if (/Failed to fetch|Load failed|NetworkError|Network request failed/i.test(msg))
+      return '网络连接失败：请求没能到达 Supabase 服务器（内地网络对它时通时不通，账号和数据不受影响）。请稍后重试，或切换网络（Wi-Fi ↔ 手机热点）再试，必要时临时开 VPN'
     return msg
   }
 
