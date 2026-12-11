@@ -2,7 +2,15 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { getApi, initApi } from './api'
 import { seedDemo } from './api/seed'
 import { DEFAULT_SETTINGS, todayStr, remaining, round2 } from './lib/core'
-import { missingSessions, computeAttendanceSave, computeAttendanceReset, renewalList, monthStats } from './lib/logic'
+import {
+  missingSessions,
+  computeAttendanceSave,
+  computeAttendanceReset,
+  computeOffsetPlan,
+  computeSettleOldPackagePlan,
+  renewalList,
+  monthStats,
+} from './lib/logic'
 
 const Ctx = createContext(null)
 export const useApp = () => useContext(Ctx)
@@ -176,6 +184,70 @@ export function AppProvider({ children }) {
     [refresh]
   )
 
+  const applyOffsetUpdates = useCallback(async (api, plan) => {
+    const ops = []
+    for (const a of plan.attendanceUpdates || []) {
+      ops.push(api.update('attendance', a.id, { packageId: a.packageId, amount: a.amount }))
+    }
+    for (const p of plan.packageUpdates || []) {
+      const patch = { usedHours: p.usedHours }
+      if (p.note !== undefined) patch.note = p.note
+      ops.push(api.update('packages', p.id, patch))
+    }
+    if (ops.length) await Promise.all(ops)
+  }, [])
+
+  // 录入新课包，并自动把同课程同池负数旧包的超扣转入新包
+  const addPackagesWithOffset = useCallback(
+    async (rows, { autoOffset = true } = {}) => {
+      const api = getApi()
+      const created = await api.insertMany('packages', rows)
+      let offset = { settledHours: 0, transferredCount: 0, transferredHours: 0, fallbackHours: 0, packageUpdates: [], attendanceUpdates: [] }
+      if (autoOffset && created.length) {
+        offset = computeOffsetPlan({
+          newPackages: created,
+          allPackages: db.packages,
+          attendance: db.attendance,
+          sessions: db.sessions,
+        })
+        await applyOffsetUpdates(api, offset)
+      }
+      await refresh()
+      return { created, offset }
+    },
+    [db, refresh, applyOffsetUpdates]
+  )
+
+  // 存量负数旧包一键用已有正余额新包抵扣
+  const settleNegativePackages = useCallback(
+    async (oldPackages) => {
+      const api = getApi()
+      const list = (oldPackages || []).filter((p) => p && round2(remaining(p)) < 0)
+      const agg = { settledHours: 0, transferredCount: 0, transferredHours: 0, fallbackHours: 0, packageUpdates: [], attendanceUpdates: [], targets: [] }
+      for (const oldPkg of list) {
+        const plan = computeSettleOldPackagePlan({
+          oldPkg,
+          allPackages: db.packages,
+          attendance: db.attendance,
+          sessions: db.sessions,
+        })
+        if (plan.settledHours > 0) {
+          await applyOffsetUpdates(api, plan)
+          agg.settledHours = round2(agg.settledHours + plan.settledHours)
+          agg.transferredCount += plan.transferredCount
+          agg.transferredHours = round2(agg.transferredHours + plan.transferredHours)
+          agg.fallbackHours = round2(agg.fallbackHours + plan.fallbackHours)
+          agg.packageUpdates.push(...plan.packageUpdates)
+          agg.attendanceUpdates.push(...plan.attendanceUpdates)
+          agg.targets.push(...plan.targets)
+        }
+      }
+      if (agg.settledHours > 0) await refresh()
+      return agg
+    },
+    [db, refresh, applyOffsetUpdates]
+  )
+
   // —— 班课：更新后重建未来未点名课次 ——
   const updateGroup = useCallback(
     async (groupId, patch, studentIds) => {
@@ -346,6 +418,8 @@ export function AppProvider({ children }) {
     createMany,
     update,
     remove,
+    addPackagesWithOffset,
+    settleNegativePackages,
     updateGroup,
     deleteGroup,
     saveAttendance,

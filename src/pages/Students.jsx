@@ -11,9 +11,14 @@ import {
   BookOpen,
   ClipboardList,
   Wallet,
+  ChevronDown,
+  ChevronUp,
+  RefreshCw,
 } from 'lucide-react'
 import { useApp } from '../store'
 import { fmtDate, fmtDateFull, hoursFmt, money, remaining, round2, unitPrice, hhmm, STATUS_LABEL } from '../lib/core'
+import { bundleStatus, computeSettleOldPackagePlan, previewNegativeOffset } from '../lib/logic'
+import { packageRowsFor } from '../lib/actions'
 import { Avatar, Badge, Button, Card, Empty, Field, Input, Modal, Select, Textarea, cn, HoursText } from '../ui'
 import Layout from '../components/Layout'
 
@@ -143,11 +148,13 @@ export default function Students() {
 // ============================================================
 export function StudentDetail() {
   const { id } = useParams()
-  const { db, remove, update, confirm, toast, settings } = useApp()
+  const { db, remove, update, confirm, toast, settings, settleNegativePackages } = useApp()
   const nav = useNavigate()
   const [editOpen, setEditOpen] = useState(false)
   const [pkgOpen, setPkgOpen] = useState(false)
   const [editPkg, setEditPkg] = useState(null) // 课包编辑对象
+  const [showExhausted, setShowExhausted] = useState(false)
+  const [settlingId, setSettlingId] = useState(null)
   const threshold = Number(settings.renewalThreshold) || 20
 
   const stu = db.students.find((s) => s.id === id)
@@ -166,20 +173,42 @@ export function StudentDetail() {
     )
 
   const pkgs = db.packages.filter((p) => p.studentId === stu.id)
-  // 按缴费(bundeId)分组展示
+  // 按缴费(bundleId)分组展示
   const bundles = []
   const seen = new Set()
-  for (const p of pkgs.sort((a, b) => (a.purchasedAt < b.purchasedAt ? 1 : -1))) {
+  const sortedPkgs = [...pkgs].sort(
+    (a, b) =>
+      String(b.purchasedAt || '').localeCompare(String(a.purchasedAt || '')) ||
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+  )
+  for (const p of sortedPkgs) {
     if (seen.has(p.bundleId)) continue
     seen.add(p.bundleId)
+    const formal = pkgs.find((x) => x.bundleId === p.bundleId && x.kind === 'formal')
+    const gift = pkgs.find((x) => x.bundleId === p.bundleId && x.kind === 'gift')
     bundles.push({
       bundleId: p.bundleId,
       courseId: p.courseId,
       purchasedAt: p.purchasedAt,
-      note: p.note,
-      formal: pkgs.find((x) => x.bundleId === p.bundleId && x.kind === 'formal'),
-      gift: pkgs.find((x) => x.bundleId === p.bundleId && x.kind === 'gift'),
+      note: formal?.note || '',
+      formal,
+      gift,
     })
+  }
+
+  // 按课程汇总正式池总剩余（避免用完/负数旧包在已续费后误报续费提醒）
+  const formalTotalByCourse = new Map()
+  for (const p of pkgs) {
+    if (p.kind !== 'formal') continue
+    formalTotalByCourse.set(p.courseId, round2((formalTotalByCourse.get(p.courseId) || 0) + remaining(p)))
+  }
+  const activeBundles = bundles.filter((b) => bundleStatus(b) !== 'exhausted')
+  const exhaustedBundles = bundles.filter((b) => bundleStatus(b) === 'exhausted')
+  const firstActiveBundleByCourse = new Map()
+  for (const b of activeBundles) {
+    if (bundleStatus(b) === 'active' && !firstActiveBundleByCourse.has(b.courseId)) {
+      firstActiveBundleByCourse.set(b.courseId, b.bundleId)
+    }
   }
 
   const history = useMemo(() => {
@@ -199,6 +228,152 @@ export function StudentDetail() {
     await remove('students', stu.id)
     toast('已删除')
     nav('/students')
+  }
+
+  const handleSettleBundle = async (b, negList, preview) => {
+    const parts = [`将从同课程可用新课包抵扣 ${hoursFmt(preview.settledHours)} 课时`]
+    if (preview.transferredCount > 0) parts.push(`转挂 ${preview.transferredCount} 节历史点名记录并按新包单价重算`)
+    if (preview.fallbackHours > 0) parts.push(`另有 ${hoursFmt(preview.fallbackHours)} 课时直接平账`)
+    const ok = await confirm('抵扣旧课包欠费', `${parts.join('，')}，旧课包将结清归零。确定执行？`)
+    if (!ok) return
+    setSettlingId(b.bundleId)
+    try {
+      const res = await settleNegativePackages(negList)
+      if (!res.settledHours) {
+        toast('没有找到可用的同课程正余额课包', 'error')
+        return
+      }
+      toast(
+        res.transferredCount > 0
+          ? `已抵扣 ${hoursFmt(res.settledHours)} 课时（转挂 ${res.transferredCount} 节记录）`
+          : `已抵扣平账 ${hoursFmt(res.settledHours)} 课时`
+      )
+    } catch (e) {
+      toast(e.message || '抵扣失败', 'error')
+    } finally {
+      setSettlingId(null)
+    }
+  }
+
+  const renderBundleCard = (b) => {
+    const course = db.courses.find((c) => c.id === b.courseId)
+    const fRem = b.formal ? remaining(b.formal) : null
+    const gRem = b.gift ? remaining(b.gift) : null
+    const status = bundleStatus(b)
+    const isExhausted = status === 'exhausted'
+    const isNegative = status === 'negative'
+    const courseFormalRem = formalTotalByCourse.get(b.courseId) ?? 0
+    const showLow =
+      status === 'active' &&
+      courseFormalRem < threshold &&
+      firstActiveBundleByCourse.get(b.courseId) === b.bundleId
+
+    const negList = isNegative ? [b.formal, b.gift].filter((p) => p && round2(remaining(p)) < 0) : []
+    const settlePreview = isNegative
+      ? negList.reduce(
+          (acc, oldPkg) => {
+            const p = computeSettleOldPackagePlan({
+              oldPkg,
+              allPackages: pkgs,
+              attendance: db.attendance,
+              sessions: db.sessions,
+            })
+            return {
+              settledHours: round2(acc.settledHours + p.settledHours),
+              transferredCount: acc.transferredCount + p.transferredCount,
+              fallbackHours: round2(acc.fallbackHours + p.fallbackHours),
+            }
+          },
+          { settledHours: 0, transferredCount: 0, fallbackHours: 0 }
+        )
+      : null
+
+    return (
+      <Card
+        key={b.bundleId}
+        className={cn(
+          'p-4',
+          isExhausted && 'border-slate-200/80 bg-slate-50/80 text-slate-500',
+          isNegative && 'border-red-200'
+        )}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 font-semibold">
+            <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: course?.color }} />
+            <span className={cn(isExhausted && 'text-slate-500')}>{course?.name} 课包</span>
+            <span className="text-xs font-normal text-slate-400">{fmtDate(b.purchasedAt)} 购</span>
+            {isNegative && <Badge tone="red">已超扣</Badge>}
+            {isExhausted && <Badge tone="gray">已用完</Badge>}
+          </div>
+          <button
+            className="shrink-0 rounded-lg p-1.5 text-slate-300 hover:bg-slate-50 hover:text-slate-500"
+            onClick={() => setEditPkg(b)}
+          >
+            <Pencil size={15} />
+          </button>
+        </div>
+        <div className="mt-3 grid grid-cols-2 gap-3">
+          {b.formal && (
+            <div
+              className={cn(
+                'rounded-xl p-3',
+                fRem < 0 ? 'bg-red-50' : isExhausted ? 'bg-slate-100/80' : 'bg-slate-50'
+              )}
+            >
+              <div className="text-xs text-slate-400">正式池</div>
+              <div className={cn('mt-0.5 text-xl font-bold tabular-nums', isExhausted && 'text-slate-500')}>
+                {isExhausted ? <span>{hoursFmt(fRem)}</span> : <HoursText value={fRem} />}
+                <span className="ml-1 text-xs font-normal text-slate-400">/ {hoursFmt(b.formal.totalHours)}</span>
+              </div>
+              <div className="mt-1 text-[11px] text-slate-400">
+                {money(b.formal.price)} · {money(unitPrice(b.formal))}/课时
+              </div>
+            </div>
+          )}
+          {b.gift && (
+            <div className={cn('rounded-xl p-3', gRem < 0 ? 'bg-red-50' : isExhausted ? 'bg-slate-100/70' : 'bg-emerald-50/60')}>
+              <div className={cn('text-xs', isExhausted ? 'text-slate-400' : 'text-emerald-600/70')}>赠送池（比赛课时）</div>
+              <div
+                className={cn(
+                  'mt-0.5 text-xl font-bold tabular-nums',
+                  gRem < 0 ? 'text-red-500' : isExhausted ? 'text-slate-500' : 'text-emerald-700'
+                )}
+              >
+                {hoursFmt(gRem)}
+                <span className={cn('ml-1 text-xs font-normal', isExhausted ? 'text-slate-400' : 'text-emerald-600/60')}>
+                  / {hoursFmt(b.gift.totalHours)}
+                </span>
+              </div>
+              <div className={cn('mt-1 text-[11px]', isExhausted ? 'text-slate-400' : 'text-emerald-600/50')}>消课不计费</div>
+            </div>
+          )}
+        </div>
+        {b.note && <div className="mt-2 truncate text-xs text-slate-400">备注：{b.note}</div>}
+        {isNegative && (
+          settlePreview && settlePreview.settledHours > 0 ? (
+            <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              <span>已有可用新课包，可抵扣 {hoursFmt(settlePreview.settledHours)} 课时</span>
+              <Button
+                size="sm"
+                variant="soft"
+                disabled={settlingId === b.bundleId}
+                onClick={() => handleSettleBundle(b, negList, settlePreview)}
+              >
+                <RefreshCw size={13} />
+                {settlingId === b.bundleId ? '抵扣中…' : '用新课包抵扣'}
+              </Button>
+            </div>
+          ) : (
+            <div className="mt-2 text-xs text-red-500">⚠ 课时已超扣，续费录入新课包后将自动抵扣</div>
+          )
+        )}
+        {showLow && (
+          <div className="mt-2 text-xs text-amber-600">
+            ⚠ 该课程总剩 {hoursFmt(courseFormalRem)} 课时，建议跟进续费
+          </div>
+        )}
+      </Card>
+    )
   }
 
   return (
@@ -259,57 +434,41 @@ export function StudentDetail() {
           <Empty text="还没有课包，点击「新增课包」录入缴费" />
         </Card>
       ) : (
-        <div className="grid gap-3 md:grid-cols-2">
-          {bundles.map((b) => {
-            const course = db.courses.find((c) => c.id === b.courseId)
-            const fRem = b.formal ? remaining(b.formal) : null
-            const gRem = b.gift ? remaining(b.gift) : null
-            const low = (fRem ?? 0) + (gRem ?? 0) <= threshold
-            return (
-              <Card key={b.bundleId} className="p-4">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 font-semibold">
-                    <span className="h-2.5 w-2.5 rounded-full" style={{ background: course?.color }} />
-                    {course?.name} 课包
-                    <span className="text-xs font-normal text-slate-400">{fmtDate(b.purchasedAt)} 购</span>
-                  </div>
-                  <button
-                    className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-50 hover:text-slate-500"
-                    onClick={() => setEditPkg(b)}
-                  >
-                    <Pencil size={15} />
-                  </button>
+        <div className="space-y-3">
+          {activeBundles.length > 0 && (
+            <div className="grid gap-3 md:grid-cols-2">
+              {activeBundles.map(renderBundleCard)}
+            </div>
+          )}
+          {exhaustedBundles.length > 0 && (
+            <div className="space-y-3">
+              <button
+                type="button"
+                onClick={() => setShowExhausted((v) => !v)}
+                className="flex w-full items-center justify-between rounded-2xl border border-slate-200 bg-slate-50/90 px-4 py-3 text-left text-sm text-slate-600 transition hover:bg-slate-100/80"
+              >
+                <span className="font-medium">
+                  已用完的历史课包（{exhaustedBundles.length}）
+                  <span className="ml-2 text-xs font-normal text-slate-400">
+                    {exhaustedBundles
+                      .slice(0, 2)
+                      .map((b) => `${fmtDate(b.purchasedAt)} ${db.courses.find((c) => c.id === b.courseId)?.name || ''}`)
+                      .join(' · ')}
+                    {exhaustedBundles.length > 2 ? '…' : ''}
+                  </span>
+                </span>
+                <span className="inline-flex shrink-0 items-center gap-1 text-xs text-slate-500">
+                  {showExhausted ? '收起' : '展开查看'}
+                  {showExhausted ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                </span>
+              </button>
+              {showExhausted && (
+                <div className="grid gap-3 md:grid-cols-2">
+                  {exhaustedBundles.map(renderBundleCard)}
                 </div>
-                <div className="mt-3 grid grid-cols-2 gap-3">
-                  {b.formal && (
-                    <div className={cn('rounded-xl p-3', fRem < 0 ? 'bg-red-50' : 'bg-slate-50')}>
-                      <div className="text-xs text-slate-400">正式池</div>
-                      <div className="mt-0.5 text-xl font-bold tabular-nums">
-                        <HoursText value={fRem} />
-                        <span className="ml-1 text-xs font-normal text-slate-400">/ {hoursFmt(b.formal.totalHours)}</span>
-                      </div>
-                      <div className="mt-1 text-[11px] text-slate-400">
-                        {money(b.formal.price)} · {money(unitPrice(b.formal))}/课时
-                      </div>
-                    </div>
-                  )}
-                  {b.gift && (
-                    <div className="rounded-xl bg-emerald-50/60 p-3">
-                      <div className="text-xs text-emerald-600/70">赠送池（比赛课时）</div>
-                      <div className="mt-0.5 text-xl font-bold tabular-nums text-emerald-700">
-                        {hoursFmt(gRem)}
-                        <span className="ml-1 text-xs font-normal text-emerald-600/60">/ {hoursFmt(b.gift.totalHours)}</span>
-                      </div>
-                      <div className="mt-1 text-[11px] text-emerald-600/50">消课不计费</div>
-                    </div>
-                  )}
-                </div>
-                {low && (
-                  <div className="mt-2 text-xs text-amber-600">⚠ 剩余课时不足，建议跟进续费</div>
-                )}
-              </Card>
-            )
-          })}
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -483,12 +642,14 @@ export function StudentForm({ open, onClose, initial }) {
 // 课包表单（一次录入 正式 + 赠送）
 // ============================================================
 export function PackageForm({ open, onClose, studentId, defaultCourseId }) {
-  const { db, create, createMany, toast } = useApp()
+  const { db, addPackagesWithOffset, toast } = useApp()
   const [form, setForm] = useState(null)
+  const [autoOffset, setAutoOffset] = useState(true)
   const [saving, setSaving] = useState(false) // 防双击重复提交
 
   React.useEffect(() => {
     if (open) {
+      setAutoOffset(true)
       setForm({
         courseId: defaultCourseId || db.courses[0]?.id || '',
         formalHours: 100,
@@ -503,6 +664,14 @@ export function PackageForm({ open, onClose, studentId, defaultCourseId }) {
   if (!open || !form) return null
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }))
   const unit = form.formalHours > 0 ? round2(form.price / form.formalHours) : 0
+  const offsetPreview = previewNegativeOffset({
+    packages: db.packages,
+    studentId,
+    courseId: form.courseId,
+    formalHours: form.formalHours,
+    giftHours: form.giftHours,
+  })
+  const hasDebt = offsetPreview.formalDebt > 0 || offsetPreview.giftDebt > 0
 
   const submit = async () => {
     if (!form.courseId) {
@@ -513,38 +682,27 @@ export function PackageForm({ open, onClose, studentId, defaultCourseId }) {
       toast('课时要大于 0', 'error')
       return
     }
-    const bundleId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now())
-    const rows = []
-    if (form.formalHours > 0) {
-      rows.push({
-        studentId,
-        courseId: form.courseId,
-        kind: 'formal',
-        bundleId,
-        totalHours: Number(form.formalHours),
-        usedHours: 0,
-        price: Number(form.price) || 0,
-        purchasedAt: form.purchasedAt,
-        note: form.note,
-      })
-    }
-    if (form.giftHours > 0) {
-      rows.push({
-        studentId,
-        courseId: form.courseId,
-        kind: 'gift',
-        bundleId,
-        totalHours: Number(form.giftHours),
-        usedHours: 0,
-        price: 0,
-        purchasedAt: form.purchasedAt,
-        note: form.note ? form.note + '（赠送）' : '报名赠送',
-      })
-    }
+    const rows = packageRowsFor({
+      studentId,
+      courseId: form.courseId,
+      formalHours: form.formalHours,
+      giftHours: form.giftHours,
+      price: form.price,
+      purchasedAt: form.purchasedAt,
+      note: form.note,
+    })
     setSaving(true)
     try {
-      await createMany('packages', rows)
-      toast(`课包已录入：正式 ${hoursFmt(form.formalHours)} + 赠送 ${hoursFmt(form.giftHours)} 课时`)
+      const { offset } = await addPackagesWithOffset(rows, { autoOffset })
+      if (offset.settledHours > 0) {
+        toast(
+          offset.transferredCount > 0
+            ? `课包已录入，已自动抵扣旧包 ${hoursFmt(offset.settledHours)} 课时（转挂 ${offset.transferredCount} 节记录）`
+            : `课包已录入，已自动抵扣旧包 ${hoursFmt(offset.settledHours)} 课时`
+        )
+      } else {
+        toast(`课包已录入：正式 ${hoursFmt(form.formalHours)} + 赠送 ${hoursFmt(form.giftHours)} 课时`)
+      }
       onClose()
     } catch (e) {
       toast(e.message || '保存失败', 'error')
@@ -596,6 +754,33 @@ export function PackageForm({ open, onClose, studentId, defaultCourseId }) {
       <div className="mt-3 rounded-xl bg-blue-50 p-3 text-sm text-blue-700">
         单价：{money(unit)} / 课时，消课时自动计算耗课金额；赠送池消课计 ¥0。
       </div>
+      {hasDebt && (
+        <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+          <input
+            type="checkbox"
+            className="mt-0.5 h-4 w-4 accent-blue-600"
+            checked={autoOffset}
+            onChange={(e) => setAutoOffset(e.target.checked)}
+          />
+          <div className="leading-snug">
+            <div className="font-medium">
+              自动抵扣旧包欠费（
+              {[
+                offsetPreview.formalDebt > 0 && `正式池欠 ${hoursFmt(offsetPreview.formalDebt)} 课时`,
+                offsetPreview.giftDebt > 0 && `赠送池欠 ${hoursFmt(offsetPreview.giftDebt)} 课时`,
+              ]
+                .filter(Boolean)
+                .join('、')}
+              ）
+            </div>
+            <div className="mt-0.5 text-xs text-amber-700">
+              {offsetPreview.totalOffset > 0
+                ? `保存后将自动把超扣记录转入新课包并结清旧包（本次抵扣 ${hoursFmt(offsetPreview.totalOffset)} 课时）`
+                : '当前新课包对应池课时为 0，暂无法抵扣'}
+            </div>
+          </div>
+        </label>
+      )}
     </Modal>
   )
 }
@@ -606,6 +791,7 @@ export function PackageForm({ open, onClose, studentId, defaultCourseId }) {
 function PackageEditModal({ bundle, onClose }) {
   const { db, update, remove, toast, confirm } = useApp()
   const [form, setForm] = useState(null)
+  const [saving, setSaving] = useState(false)
 
   React.useEffect(() => {
     if (bundle) {
@@ -620,6 +806,7 @@ function PackageEditModal({ bundle, onClose }) {
   if (!bundle || !form) return null
 
   const save = async () => {
+    setSaving(true)
     try {
       if (bundle.formal) await update('packages', bundle.formal.id, { totalHours: Number(form.formalHours) || 0, price: Number(form.price) || 0, note: form.note })
       if (bundle.gift) await update('packages', bundle.gift.id, { totalHours: Number(form.giftHours) || 0, note: form.note })
@@ -627,12 +814,15 @@ function PackageEditModal({ bundle, onClose }) {
       onClose()
     } catch (e) {
       toast(e.message || '保存失败', 'error')
+    } finally {
+      setSaving(false)
     }
   }
 
   const del = async () => {
     const ok = await confirm('删除课包', '删除后该课包的剩余课时和金额将消失（历史点名记录保留）。确定删除？', true)
     if (!ok) return
+    setSaving(true)
     try {
       if (bundle.formal) await remove('packages', bundle.formal.id)
       if (bundle.gift) await remove('packages', bundle.gift.id)
@@ -640,6 +830,8 @@ function PackageEditModal({ bundle, onClose }) {
       onClose()
     } catch (e) {
       toast(e.message || '删除失败', 'error')
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -650,21 +842,21 @@ function PackageEditModal({ bundle, onClose }) {
       title="编辑课包"
       footer={
         <>
-          <Button variant="danger" onClick={del}>
+          <Button variant="danger" onClick={del} disabled={saving}>
             <Trash2 size={15} /> 删除课包
           </Button>
           <div className="flex-1" />
-          <Button variant="outline" onClick={onClose}>
+          <Button variant="outline" onClick={onClose} disabled={saving}>
             取消
           </Button>
-          <Button onClick={save}>保存</Button>
+          <Button onClick={save} disabled={saving}>{saving ? '保存中…' : '保存'}</Button>
         </>
       }
     >
       <div className="grid grid-cols-2 gap-3">
         {bundle.formal && (
           <>
-            <Field label="正式课时">
+            <Field label={`正式课时（已用 ${hoursFmt(bundle.formal.usedHours)}）`}>
               <Input type="number" min="0" value={form.formalHours} onChange={(e) => setForm((f) => ({ ...f, formalHours: e.target.value }))} />
             </Field>
             <Field label="缴费金额（元）">
@@ -673,7 +865,7 @@ function PackageEditModal({ bundle, onClose }) {
           </>
         )}
         {bundle.gift && (
-          <Field label="赠送课时">
+          <Field label={`赠送课时（已用 ${hoursFmt(bundle.gift.usedHours)}）`}>
             <Input type="number" min="0" value={form.giftHours} onChange={(e) => setForm((f) => ({ ...f, giftHours: e.target.value }))} />
           </Field>
         )}

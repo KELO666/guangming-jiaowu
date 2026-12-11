@@ -1,5 +1,5 @@
 import dayjs from 'dayjs'
-import { addDays, isoWeekday, unitPrice, remaining, round2, hoursBetween } from './core'
+import { addDays, isoWeekday, unitPrice, remaining, round2, hoursBetween } from './core.js'
 
 // ============================================================
 // 业务算法：排课生成 / 消课计算 / 续费名单 / 统计
@@ -59,7 +59,9 @@ export function missingSessions(groups, sessions, today) {
 export function pickPackage(packages, { studentId, courseId, pool = 'formal', overrideId }) {
   if (overrideId) return packages.find((p) => p.id === overrideId) || null
   const mine = packages.filter((p) => p.studentId === studentId && p.courseId === courseId)
-  const byOld = (a, b) => ((a.purchasedAt || '') < (b.purchasedAt || '') ? -1 : 1)
+  const byOld = (a, b) =>
+    (a.purchasedAt || '').localeCompare(b.purchasedAt || '') ||
+    (a.createdAt || '').localeCompare(b.createdAt || '')
   const ofPool = mine.filter((p) => p.kind === pool).sort(byOld)
   if (ofPool.length) {
     const hasRem = ofPool.find((p) => remaining(p) > 0)
@@ -71,6 +73,219 @@ export function pickPackage(packages, { studentId, courseId, pool = 'formal', ov
     return hasRem || any[any.length - 1]
   }
   return null
+}
+
+const byOldPkg = (a, b) =>
+  (a.purchasedAt || '').localeCompare(b.purchasedAt || '') ||
+  (a.createdAt || '').localeCompare(b.createdAt || '') ||
+  String(a.id || '').localeCompare(String(b.id || ''))
+
+// 预览录入新课包时可自动抵扣的同课程同池负数欠费
+export function previewNegativeOffset({ packages, studentId, courseId, formalHours = 0, giftHours = 0 }) {
+  if (!studentId || !courseId) {
+    return { formalDebt: 0, giftDebt: 0, formalOffset: 0, giftOffset: 0, totalOffset: 0, negPackages: [] }
+  }
+  const negPackages = (packages || [])
+    .filter((p) => p.studentId === studentId && p.courseId === courseId && round2(remaining(p)) < 0)
+    .sort(byOldPkg)
+  const formalDebt = round2(
+    negPackages.filter((p) => p.kind === 'formal').reduce((a, p) => a + Math.abs(remaining(p)), 0)
+  )
+  const giftDebt = round2(
+    negPackages.filter((p) => p.kind === 'gift').reduce((a, p) => a + Math.abs(remaining(p)), 0)
+  )
+  const formalOffset = round2(Math.min(formalDebt, Math.max(0, Number(formalHours) || 0)))
+  const giftOffset = round2(Math.min(giftDebt, Math.max(0, Number(giftHours) || 0)))
+  return {
+    formalDebt,
+    giftDebt,
+    formalOffset,
+    giftOffset,
+    totalOffset: round2(formalOffset + giftOffset),
+    negPackages,
+  }
+}
+
+// 计算把单个负数旧包抵扣到单个正余额新包的计划（优先转挂最近超扣的点名记录，拆不开的零头自动平账）
+function planSinglePair({ oldPkg, newPkg, oldUsed, newUsed, attendance, sessById, reassignedIds }) {
+  const debt = round2(oldUsed - (Number(oldPkg.totalHours) || 0))
+  const capacity = round2((Number(newPkg.totalHours) || 0) - newUsed)
+  const targetTransfer = round2(Math.min(debt, capacity))
+  if (targetTransfer <= 0) {
+    return { settledHours: 0, transferredCount: 0, transferredHours: 0, fallbackHours: 0, attendanceUpdates: [] }
+  }
+
+  // 按课次日期+时间倒序找旧包的已点名记录，先转挂最近的超扣课次
+  const rows = (attendance || [])
+    .filter((a) => a.marked && a.packageId === oldPkg.id && !reassignedIds.has(a.id) && (Number(a.hours) || 0) > 0)
+    .map((a) => ({ a, sess: sessById.get(a.sessionId) }))
+    .sort((x, y) => {
+      const d = String(y.sess?.date || '').localeCompare(String(x.sess?.date || ''))
+      if (d !== 0) return d
+      const t = String(y.sess?.startTime || '').localeCompare(String(x.sess?.startTime || ''))
+      if (t !== 0) return t
+      return String(y.a.markedAt || '').localeCompare(String(x.a.markedAt || ''))
+    })
+
+  let need = targetTransfer
+  let transferredHours = 0
+  let transferredCount = 0
+  const attendanceUpdates = []
+  const newUnit = unitPrice(newPkg)
+
+  for (const { a } of rows) {
+    if (need <= 0) break
+    const h = round2(Number(a.hours) || 0)
+    if (h <= 0 || h > need) continue
+    reassignedIds.add(a.id)
+    attendanceUpdates.push({
+      id: a.id,
+      packageId: newPkg.id,
+      amount: newPkg.kind === 'gift' ? 0 : round2(newUnit * h),
+    })
+    transferredHours = round2(transferredHours + h)
+    transferredCount += 1
+    need = round2(need - h)
+  }
+
+  const fallbackHours = round2(need)
+  const settledHours = round2(transferredHours + fallbackHours)
+  return { settledHours, transferredCount, transferredHours, fallbackHours, attendanceUpdates }
+}
+
+function appendOffsetNote(note, fallbackHours) {
+  if (!(fallbackHours > 0)) return note
+  const tag = `含抵扣旧包欠费 ${fallbackHours} 课时`
+  const base = String(note || '').trim()
+  if (!base) return tag
+  if (base.includes(tag)) return base
+  return `${base}；${tag}`
+}
+
+// 计算录入新课包（正式/赠送）后自动抵扣旧包欠费的完整方案
+export function computeOffsetPlan({ newPackages, allPackages, attendance, sessions }) {
+  const createdIds = new Set((newPackages || []).map((p) => p.id))
+  const sessById = new Map((sessions || []).map((s) => [s.id, s]))
+  const usedMap = new Map()
+  const fallbackOnPkg = new Map()
+  const noteMap = new Map()
+  for (const p of [...(allPackages || []), ...(newPackages || [])]) {
+    usedMap.set(p.id, Number(p.usedHours) || 0)
+    noteMap.set(p.id, p.note || '')
+  }
+
+  const candidatesOld = (allPackages || [])
+    .filter((p) => !createdIds.has(p.id) && round2((Number(p.totalHours) || 0) - usedMap.get(p.id)) < 0)
+    .sort(byOldPkg)
+
+  const reassignedIds = new Set()
+  const attendanceUpdates = []
+  const touchedIds = new Set()
+  let settledHours = 0
+  let transferredCount = 0
+  let transferredHours = 0
+  let fallbackHours = 0
+
+  for (const newPkg of newPackages || []) {
+    for (const oldPkg of candidatesOld) {
+      if (oldPkg.studentId !== newPkg.studentId || oldPkg.courseId !== newPkg.courseId || oldPkg.kind !== newPkg.kind) continue
+      const oldUsed = usedMap.get(oldPkg.id)
+      const newUsed = usedMap.get(newPkg.id)
+      if (round2(oldUsed - (Number(oldPkg.totalHours) || 0)) <= 0) continue
+      if (round2((Number(newPkg.totalHours) || 0) - newUsed) <= 0) break
+
+      const step = planSinglePair({ oldPkg, newPkg, oldUsed, newUsed, attendance, sessById, reassignedIds })
+      if (step.settledHours <= 0) continue
+
+      usedMap.set(oldPkg.id, round2(oldUsed - step.settledHours))
+      usedMap.set(newPkg.id, round2(newUsed + step.settledHours))
+      touchedIds.add(oldPkg.id)
+      touchedIds.add(newPkg.id)
+      attendanceUpdates.push(...step.attendanceUpdates)
+      settledHours = round2(settledHours + step.settledHours)
+      transferredCount += step.transferredCount
+      transferredHours = round2(transferredHours + step.transferredHours)
+      fallbackHours = round2(fallbackHours + step.fallbackHours)
+      if (step.fallbackHours > 0) {
+        fallbackOnPkg.set(newPkg.id, round2((fallbackOnPkg.get(newPkg.id) || 0) + step.fallbackHours))
+      }
+    }
+  }
+
+  const packageUpdates = [...touchedIds].map((id) => {
+    const patch = { usedHours: usedMap.get(id) }
+    const fb = fallbackOnPkg.get(id) || 0
+    if (fb > 0) patch.note = appendOffsetNote(noteMap.get(id), fb)
+    return { id, ...patch }
+  })
+
+  return { settledHours, transferredCount, transferredHours, fallbackHours, packageUpdates, attendanceUpdates }
+}
+
+// 存量负数旧包一键用已有正余额新包抵扣
+export function computeSettleOldPackagePlan({ oldPkg, allPackages, attendance, sessions }) {
+  if (!oldPkg || round2(remaining(oldPkg)) >= 0) {
+    return { settledHours: 0, transferredCount: 0, transferredHours: 0, fallbackHours: 0, packageUpdates: [], attendanceUpdates: [], targets: [] }
+  }
+  const sessById = new Map((sessions || []).map((s) => [s.id, s]))
+  const targets = (allPackages || [])
+    .filter(
+      (p) =>
+        p.id !== oldPkg.id &&
+        p.studentId === oldPkg.studentId &&
+        p.courseId === oldPkg.courseId &&
+        p.kind === oldPkg.kind &&
+        round2(remaining(p)) > 0
+    )
+    .sort(byOldPkg)
+
+  if (!targets.length) {
+    return { settledHours: 0, transferredCount: 0, transferredHours: 0, fallbackHours: 0, packageUpdates: [], attendanceUpdates: [], targets: [] }
+  }
+
+  let oldUsed = Number(oldPkg.usedHours) || 0
+  const reassignedIds = new Set()
+  const attendanceUpdates = []
+  const packageUpdates = []
+  let settledHours = 0
+  let transferredCount = 0
+  let transferredHours = 0
+  let fallbackHours = 0
+  const usedTargets = []
+
+  for (const newPkg of targets) {
+    if (round2(oldUsed - (Number(oldPkg.totalHours) || 0)) <= 0) break
+    const newUsed = Number(newPkg.usedHours) || 0
+    const step = planSinglePair({ oldPkg, newPkg, oldUsed, newUsed, attendance, sessById, reassignedIds })
+    if (step.settledHours <= 0) continue
+
+    oldUsed = round2(oldUsed - step.settledHours)
+    const targetPatch = { id: newPkg.id, usedHours: round2(newUsed + step.settledHours) }
+    if (step.fallbackHours > 0) targetPatch.note = appendOffsetNote(newPkg.note, step.fallbackHours)
+    packageUpdates.push(targetPatch)
+    usedTargets.push({ pkg: newPkg, hours: step.settledHours })
+    attendanceUpdates.push(...step.attendanceUpdates)
+    settledHours = round2(settledHours + step.settledHours)
+    transferredCount += step.transferredCount
+    transferredHours = round2(transferredHours + step.transferredHours)
+    fallbackHours = round2(fallbackHours + step.fallbackHours)
+  }
+
+  if (settledHours > 0) {
+    packageUpdates.unshift({ id: oldPkg.id, usedHours: oldUsed })
+  }
+
+  return { settledHours, transferredCount, transferredHours, fallbackHours, packageUpdates, attendanceUpdates, targets: usedTargets }
+}
+
+// 课包组合（正式+赠送）展示状态：active | negative | exhausted
+export function bundleStatus(bundle) {
+  const fRem = bundle?.formal ? round2(remaining(bundle.formal)) : null
+  const gRem = bundle?.gift ? round2(remaining(bundle.gift)) : null
+  if ((fRem !== null && fRem < 0) || (gRem !== null && gRem < 0)) return 'negative'
+  const hasAny = fRem !== null || gRem !== null
+  if (hasAny && (fRem === null || fRem <= 0) && (gRem === null || gRem <= 0)) return 'exhausted'
+  return 'active'
 }
 
 // 计算一次点名保存的完整结果（含编辑时的回冲）

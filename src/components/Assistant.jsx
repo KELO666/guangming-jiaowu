@@ -5,7 +5,7 @@ import { useApp } from '../store'
 import { parseAssistantInput, resolveLLMCommands } from '../lib/nlu'
 import { getLLMConf, parseWithLLM, buildDict, LLM_PROVIDERS, logNluMisses } from '../lib/llm'
 import { createScheduleLine, packageRowsFor } from '../lib/actions'
-import { renewalList, expandParsedToSessions, sessionsOverlap } from '../lib/logic'
+import { renewalList, expandParsedToSessions, sessionsOverlap, previewNegativeOffset } from '../lib/logic'
 import { hoursFmt, money, remaining, round2, unitPrice, addDays, isoWeekday, todayStr, fmtDate, WEEK_CN } from '../lib/core'
 import { Badge, Button, Card, Field, Input, Select, cn } from '../ui'
 import { LineCard } from './TextScheduleModal'
@@ -48,7 +48,7 @@ const countSessions = (p) => {
 // 智能助手：一句话，办好事（先解析预览，确认后执行）
 // ============================================================
 export default function Assistant() {
-  const { db, create, createMany, update, toast, confirm, refresh, saveAttendance, updateGroup, settings } = useApp()
+  const { db, create, createMany, update, addPackagesWithOffset, toast, confirm, refresh, saveAttendance, updateGroup, settings } = useApp()
   const nav = useNavigate()
   const [text, setText] = useState('')
   const [commands, setCommands] = useState([])
@@ -251,9 +251,9 @@ export default function Assistant() {
     }
     if (!courseId) throw new Error('未选择课程')
     if (!(Number(e.formalHours) > 0) && !(Number(e.giftHours) > 0)) throw new Error('课时数不对')
-    await createMany(
-      'packages',
-      packageRowsFor({ studentId, courseId, formalHours: e.formalHours, giftHours: e.giftHours, price: e.price || 0 })
+    const { offset } = await addPackagesWithOffset(
+      packageRowsFor({ studentId, courseId, formalHours: e.formalHours, giftHours: e.giftHours, price: e.price || 0 }),
+      { autoOffset: e.autoOffset !== false }
     )
     let groupMsg = ''
     if (e.groupId) {
@@ -262,7 +262,8 @@ export default function Assistant() {
       groupMsg = `，已加入「${db.groups.find((g) => g.id === e.groupId)?.name || ''}」`
     }
     const course = db.courses.find((c) => c.id === courseId)
-    return `${created ? '新建学生' : '学生'}「${e.name}」${e.grade ? `(${e.grade})` : ''}：${course?.name} 课包 正式${hoursFmt(e.formalHours)}+赠${hoursFmt(e.giftHours)} ${e.price ? money(e.price) : ''}${courseCreated ? '，新建了课程' : ''}${groupMsg}`
+    const offsetMsg = offset.settledHours > 0 ? `（已自动抵扣旧包 ${hoursFmt(offset.settledHours)} 课时）` : ''
+    return `${created ? '新建学生' : '学生'}「${e.name}」${e.grade ? `(${e.grade})` : ''}：${course?.name} 课包 正式${hoursFmt(e.formalHours)}+赠${hoursFmt(e.giftHours)} ${e.price ? money(e.price) : ''}${courseCreated ? '，新建了课程' : ''}${groupMsg}${offsetMsg}`
   }
 
   const doPayment = async (p) => {
@@ -273,10 +274,14 @@ export default function Assistant() {
       courseId = c.id
     }
     if (!courseId) throw new Error('未选择课程')
-    await createMany('packages', packageRowsFor({ studentId: p.studentId, courseId, formalHours: p.formalHours, giftHours: p.giftHours, price: p.price || 0 }))
+    const { offset } = await addPackagesWithOffset(
+      packageRowsFor({ studentId: p.studentId, courseId, formalHours: p.formalHours, giftHours: p.giftHours, price: p.price || 0 }),
+      { autoOffset: p.autoOffset !== false }
+    )
     const stu = db.students.find((s) => s.id === p.studentId)
     const course = db.courses.find((c) => c.id === courseId)
-    return `「${stu?.name}」${course?.name} 课包：正式${hoursFmt(p.formalHours)}+赠${hoursFmt(p.giftHours)} ${p.price ? money(p.price) : ''} 已录入`
+    const offsetMsg = offset.settledHours > 0 ? `（已自动抵扣旧包 ${hoursFmt(offset.settledHours)} 课时）` : ''
+    return `「${stu?.name}」${course?.name} 课包：正式${hoursFmt(p.formalHours)}+赠${hoursFmt(p.giftHours)} ${p.price ? money(p.price) : ''} 已录入${offsetMsg}`
   }
 
   const doAttendance = async (a) => {
@@ -628,12 +633,40 @@ function EnrollFields({ e, update }) {
         {e.grade ? `（${e.grade}）` : ''} → 录入课包（正式 {hoursFmt(e.formalHours)} + 赠送 {hoursFmt(e.giftHours)}，{money(e.price || 0)}）
         {e.groupId ? ' → 加入所选班课' : '，不加入班课'}
       </div>
+      {(() => {
+        const pv = previewNegativeOffset({
+          packages: db.packages,
+          studentId: e.studentId,
+          courseId: e.courseId,
+          formalHours: e.formalHours,
+          giftHours: e.giftHours,
+        })
+        if (!(pv.formalDebt > 0 || pv.giftDebt > 0)) return null
+        return (
+          <label className="flex cursor-pointer items-center gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            <input
+              type="checkbox"
+              className="h-3.5 w-3.5 accent-blue-600"
+              checked={e.autoOffset !== false}
+              onChange={(ev) => update({ autoOffset: ev.target.checked })}
+            />
+            自动抵扣该课程旧包欠费（本次可抵 {hoursFmt(pv.totalOffset)} 课时）
+          </label>
+        )
+      })()}
     </div>
   )
 }
 
 function PaymentFields({ p, update }) {
   const { db } = useApp()
+  const pv = previewNegativeOffset({
+    packages: db.packages,
+    studentId: p.studentId,
+    courseId: p.courseId,
+    formalHours: p.formalHours,
+    giftHours: p.giftHours,
+  })
   return (
     <div className="space-y-2.5">
       <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
@@ -679,6 +712,17 @@ function PaymentFields({ p, update }) {
       <div className="rounded-xl bg-slate-50 p-2.5 text-xs text-slate-500">
         将执行：给「{db.students.find((s) => s.id === p.studentId)?.name || '?'}」录入 {p.courseName || '所选课程'} 课包（正式 {hoursFmt(p.formalHours)} + 赠送 {hoursFmt(p.giftHours)}，{money(p.price || 0)}）
       </div>
+      {(pv.formalDebt > 0 || pv.giftDebt > 0) && (
+        <label className="flex cursor-pointer items-center gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          <input
+            type="checkbox"
+            className="h-3.5 w-3.5 accent-blue-600"
+            checked={p.autoOffset !== false}
+            onChange={(ev) => update({ autoOffset: ev.target.checked })}
+          />
+          自动抵扣该课程旧包欠费（本次可抵 {hoursFmt(pv.totalOffset)} 课时）
+        </label>
+      )}
     </div>
   )
 }

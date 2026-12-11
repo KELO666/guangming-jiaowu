@@ -157,7 +157,15 @@ export default function AttendanceSheet({ session }) {
 
   const pkgStudent = pkgModalFor ? studentById.get(pkgModalFor) : null
   const pkgEntry = pkgModalFor ? entries.find((e) => e.studentId === pkgModalFor) : null
-  const pkgOptions = pkgModalFor ? db.packages.filter((p) => p.studentId === pkgModalFor) : []
+  const pkgOptions = pkgModalFor
+    ? db.packages
+        .filter((p) => p.studentId === pkgModalFor)
+        .sort((a, b) => {
+          const az = round2(remaining(a)) === 0 ? 1 : 0
+          const bz = round2(remaining(b)) === 0 ? 1 : 0
+          return az - bz || String(b.purchasedAt || '').localeCompare(String(a.purchasedAt || ''))
+        })
+    : []
 
   return (
     <div className="space-y-4">
@@ -333,6 +341,8 @@ export default function AttendanceSheet({ session }) {
           )}
           {pkgOptions.map((p) => {
             const c = db.courses.find((x) => x.id === p.courseId)
+            const rem = round2(remaining(p))
+            const exhausted = rem === 0
             return (
               <button
                 key={p.id}
@@ -342,19 +352,24 @@ export default function AttendanceSheet({ session }) {
                 }}
                 className={cn(
                   'flex w-full items-center justify-between rounded-xl border p-3 text-left transition',
-                  pkgEntry?.packageIdOverride === p.id ? 'border-blue-400 bg-blue-50' : 'border-slate-200 hover:bg-slate-50'
+                  pkgEntry?.packageIdOverride === p.id
+                    ? 'border-blue-400 bg-blue-50'
+                    : exhausted
+                      ? 'border-slate-200 bg-slate-50/70 text-slate-400 hover:bg-slate-100/70'
+                      : 'border-slate-200 hover:bg-slate-50'
                 )}
               >
                 <div>
-                  <div className="font-medium">
+                  <div className={cn('font-medium', exhausted && 'text-slate-500')}>
                     {c?.name} · {p.kind === 'gift' ? '赠送池' : '正式池'}
                   </div>
                   <div className="mt-0.5 text-xs text-slate-400">
-                    共 {hoursFmt(p.totalHours)} 课时 · 剩 {hoursFmt(remaining(p))}
+                    共 {hoursFmt(p.totalHours)} 课时 · 剩 {hoursFmt(rem)}
                     {p.kind === 'formal' && p.price > 0 && ` · ${money(unitPrice(p))}/课时`}
                   </div>
                 </div>
-                {remaining(p) < 0 && <Badge tone="red">已超扣</Badge>}
+                {rem < 0 && <Badge tone="red">已超扣</Badge>}
+                {exhausted && <Badge tone="gray">已用完</Badge>}
               </button>
             )
           })}
